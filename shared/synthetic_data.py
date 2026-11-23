@@ -731,3 +731,198 @@ def simulate_channel_experiment(
         "test_weeks": test_weeks,
         "test_spend": test_spend,
     }
+
+
+# ---------------------------------------------------------------------------
+# Chapter 15: identity resolution
+# ---------------------------------------------------------------------------
+
+_ROOTS = [
+    "Northgate", "Summit", "Ironwood", "Clearwater", "Redstone", "Brightpath",
+    "Granite", "Maplewood", "Silverline", "Eastbrook", "Fairmont", "Harbour",
+    "Kingsway", "Lakeshore", "Meridian", "Oakfield", "Pinecrest", "Riverton",
+    "Stonebridge", "Thornhill", "Vanguard", "Westbury", "Ashford", "Blackwell",
+    "Cedarcrest", "Dunmore", "Elmhurst", "Foxridge", "Glenmoor", "Hawthorne",
+    "Inglewood", "Juniper", "Kestrel", "Langford", "Montrose", "Norbrook",
+    "Overton", "Pembroke", "Quarry", "Rosewood", "Sandhill", "Tamarack",
+    "Underhill", "Balmoral", "Wexford", "Yarrow", "Ashcroft", "Birchwood",
+]
+
+# A middle word, which is what makes the names distinctive enough that two
+# different companies rarely collide by accident. Without it the name space is
+# small enough that genuine duplicates swamp the matching problem and every
+# precision figure looks terrible for the wrong reason.
+_MODIFIERS = [
+    "", "", "Atlantic", "Pacific", "Central", "National", "Regional", "Global",
+    "Premier", "United", "Allied", "Continental", "Dominion", "Imperial",
+    "Pioneer", "Standard", "General", "Superior", "Crown", "Heritage",
+    "Cascade", "Beacon", "Keystone", "Landmark",
+]
+_SECTORS = [
+    "Logistics", "Industrial", "Holdings", "Partners", "Systems", "Solutions",
+    "Freight", "Manufacturing", "Distribution", "Technologies", "Capital",
+    "Services", "Supply", "Resources", "Group", "Enterprises",
+]
+_SUFFIXES = ["Inc", "Incorporated", "Ltd", "Limited", "LLC", "Corp", "Corporation", ""]
+_STATES = ["ON", "QC", "BC", "AB", "MB", "NS", "SK", "NB"]
+_INDUSTRIES = ["transport", "manufacturing", "retail", "energy", "finance"]
+
+
+def _corrupt_name(name: str, rng: np.random.Generator, severity: float = 1.0) -> str:
+    """
+    Produce a realistic variant of a company name.
+
+    These are the corruptions that actually show up when two systems have been
+    collecting names independently for a decade: different legal suffixes,
+    abbreviated words, ampersands, dropped words, transposed characters and
+    ordinary typos. Nothing exotic - just enough drift that an exact join
+    fails.
+    """
+    out = name
+
+    # Legal suffix drift: Inc / Incorporated / Inc. / nothing.
+    if rng.random() < 0.55 * severity:
+        parts = out.split()
+        if parts and parts[-1].rstrip(".") in [s.rstrip(".") for s in _SUFFIXES if s]:
+            parts = parts[:-1]
+        replacement = _SUFFIXES[rng.integers(len(_SUFFIXES))]
+        if replacement:
+            parts.append(replacement + ("." if rng.random() < 0.3 else ""))
+        out = " ".join(parts)
+
+    # Abbreviate a leading direction word.
+    if rng.random() < 0.18 * severity:
+        for long, short in [("North", "N"), ("South", "S"), ("East", "E"), ("West", "W")]:
+            if out.startswith(long):
+                out = short + out[len(long):]
+                break
+
+    # Leading article drift: "The Northgate Group" vs "Northgate Group".
+    # This one matters out of proportion to how often it happens, because it
+    # changes the FIRST character - and a great many blocking schemes key on
+    # the first character. A corruption set that never touches position zero
+    # makes first-letter blocking look far better than it is in practice.
+    if rng.random() < 0.09 * severity:
+        out = out[4:] if out.startswith("The ") else "The " + out
+
+    # "and" <-> "&"
+    if rng.random() < 0.12 * severity:
+        out = out.replace(" and ", " & ") if " and " in out else out.replace(" & ", " and ")
+
+    # Drop a middle word entirely.
+    words = out.split()
+    if len(words) > 2 and rng.random() < 0.14 * severity:
+        drop = 1 + int(rng.integers(max(len(words) - 2, 1)))
+        out = " ".join(words[:drop] + words[drop + 1 :])
+
+    # Character-level noise: transpose, delete or duplicate.
+    if rng.random() < 0.22 * severity and len(out) > 5:
+        i = int(rng.integers(1, len(out) - 2))
+        kind = rng.random()
+        if kind < 0.4:
+            out = out[:i] + out[i + 1] + out[i] + out[i + 2 :]
+        elif kind < 0.7:
+            out = out[:i] + out[i + 1 :]
+        else:
+            out = out[:i] + out[i] + out[i:]
+
+    # Case and punctuation drift.
+    if rng.random() < 0.3 * severity:
+        out = out.upper() if rng.random() < 0.5 else out.title()
+    if rng.random() < 0.15 * severity:
+        out = out.replace(",", "").replace(".", "")
+
+    return out.strip()
+
+
+def make_entity_data(
+    n_entities: int = 3_000,
+    present_a: float = 0.78,
+    present_b: float = 0.82,
+    seed: int = 404,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """
+    Two systems holding records about the same companies, under different names.
+
+    This is the Chapter 8 telecom problem: a wireless account system and a
+    third-party business directory, each with its own spelling of every company
+    name, and a question from leadership about which companies appear in both.
+
+    The generator deliberately reuses root words across different entities, so
+    the data contains genuinely hard negatives - "Northgate Logistics" and
+    "Northgate Holdings" are different companies that any string-similarity
+    measure will think look alike. Those pairs are what make the threshold
+    decision matter. A dataset of easy cases would make any method look good.
+
+    Returns
+    -------
+    (system_a, system_b, truth)
+        system_a : record_id, entity_id, name, state, industry
+        system_b : same shape, independently corrupted names
+        truth    : counts, and the set of entity_ids present in both
+    """
+    rng = np.random.default_rng(seed)
+
+    entities = []
+    for entity_id in range(n_entities):
+        root = _ROOTS[rng.integers(len(_ROOTS))]
+        modifier = _MODIFIERS[rng.integers(len(_MODIFIERS))]
+        sector = _SECTORS[rng.integers(len(_SECTORS))]
+        suffix = _SUFFIXES[rng.integers(len(_SUFFIXES))]
+        canonical = " ".join(x for x in [root, modifier, sector, suffix] if x)
+        entities.append(
+            {
+                "entity_id": entity_id,
+                "canonical_name": canonical,
+                "state": _STATES[rng.integers(len(_STATES))],
+                "industry": _INDUSTRIES[rng.integers(len(_INDUSTRIES))],
+            }
+        )
+
+    rows_a, rows_b = [], []
+    for e in entities:
+        if rng.random() < present_a:
+            rows_a.append(
+                {
+                    "record_id": f"A{len(rows_a):06d}",
+                    "entity_id": e["entity_id"],
+                    "name": _corrupt_name(e["canonical_name"], rng),
+                    # State is occasionally wrong too - head office moves, data
+                    # entry errors. This is what breaks naive blocking.
+                    "state": (
+                        e["state"]
+                        if rng.random() > 0.04
+                        else _STATES[rng.integers(len(_STATES))]
+                    ),
+                    "industry": e["industry"],
+                }
+            )
+        if rng.random() < present_b:
+            rows_b.append(
+                {
+                    "record_id": f"B{len(rows_b):06d}",
+                    "entity_id": e["entity_id"],
+                    "name": _corrupt_name(e["canonical_name"], rng),
+                    "state": (
+                        e["state"]
+                        if rng.random() > 0.04
+                        else _STATES[rng.integers(len(_STATES))]
+                    ),
+                    "industry": e["industry"],
+                }
+            )
+
+    system_a = pd.DataFrame(rows_a)
+    system_b = pd.DataFrame(rows_b)
+
+    shared = set(system_a["entity_id"]) & set(system_b["entity_id"])
+    truth = {
+        "n_entities": n_entities,
+        "n_a": len(system_a),
+        "n_b": len(system_b),
+        "n_matchable": len(shared),
+        "shared_entity_ids": shared,
+        "all_pairs": len(system_a) * len(system_b),
+        "seed": seed,
+    }
+    return system_a, system_b, truth

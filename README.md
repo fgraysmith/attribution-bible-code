@@ -56,9 +56,16 @@ Python 3.10 or later.
 | `04_experiment_priors.py` | Converting an experimental iROAS into a prior; 64% error reduction from two holdouts |
 | `05_budget_optimization.py` | Optimising allocation, and the 10% revenue destroyed by acting on a collinear model |
 
-### `ch15-identity-resolution/`
+### `ch15-identity-resolution/` — Implementing identity resolution
 
-Placeholder. Code lands when that chapter publishes.
+| Script | What it covers |
+|---|---|
+| `idr_matching.py` | Five similarity measures and seven blocking strategies, implemented from scratch |
+| `01_deterministic_vs_probabilistic.py` | Why exact matching finds 9% of genuine pairs, and normalisation 45% |
+| `02_similarity_measures.py` | What each measure misses; why Jaro-Winkler's prefix bonus backfires on company names |
+| `03_blocking.py` | 5.9M pairs, the recall ceiling blocking imposes, and why unioning cheap keys beats intersecting them |
+| `04_classifier_and_threshold.py` | Learned weights, base-rate correction, and the precision plateau no threshold can beat |
+| `05_downstream_impact.py` | Identity errors propagated into MTA: the bias, its direction, and why last touch is immune |
 
 ### `shared/synthetic_data.py`
 
@@ -71,6 +78,7 @@ The generators are deliberately realistic in the ways that matter for the method
 - **Seasonal ramp in the post period.** So the naive pre/post comparison is actively misleading, not merely imprecise.
 - **Zero-inflated, right-skewed revenue.** Real revenue is not normally distributed, and some estimators behave differently when it isn't.
 - **Exposure frequency with diminishing returns.** Journey data carries exposure *counts*, not just flags, with effects scaling on log frequency. Binary exposure would make the continuous methods (Aumann-Shapley) inapplicable and would overstate how well the discrete ones do.
+- **Entity names that collide on purpose.** `make_entity_data()` reuses root words across different companies, so `Northgate Logistics` and `Northgate Holdings` are genuinely different firms. Without hard negatives, every matching method looks excellent. A small residue of names is identical after normalisation while belonging to different companies, which is what puts a real ceiling on precision.
 - **Media plans that are collinear on request.** `make_mmm_data(collinear=True)` flights every channel on one shared seasonal pattern, taking mean absolute spend correlation from 0.05 to 0.83 while leaving the true contribution shares unchanged. It is the cleanest way to see that identifiability is a property of your media plan, not your estimator.
 
 ---
